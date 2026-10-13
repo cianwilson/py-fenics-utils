@@ -4,11 +4,38 @@ import pyvista as pv
 import numpy as np
 import functools
 import vtk
+import os, shutil, subprocess, time
 
-try:
-    pv.start_xvfb()
-except OSError:
-    pass
+_xvfb_started = False
+
+def start_xvfb(display=':99', wait=3):
+    """
+    Start the virtual framebuffer Xvfb on display (if available) and set DISPLAY to use it, 
+    the first time it's called (subsequent calls do nothing).
+
+    This is called lazily, when a plotter is first created or shown, rather than on import so that 
+    workflows that don't plot don't start Xvfb (or wait for it).
+
+    Equivalent to pv.start_xvfb but launches Xvfb using subprocess, which closes inherited file
+    descriptors, rather than os.system, which passes them on to the (persistent) Xvfb process.
+    Under mpirun these include the MPI launcher's pipes and sockets, which Xvfb would otherwise
+    hold open after python exits, so that mpirun never returns.
+    """
+    global _xvfb_started
+    if _xvfb_started: return
+    _xvfb_started = True
+    if os.name != 'posix' or shutil.which('Xvfb') is None: return
+    window_size = pv.global_theme.window_size
+    subprocess.Popen(['Xvfb', display, '-screen', '0', f'{window_size[0]:d}x{window_size[1]:d}x24'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    os.environ['DISPLAY'] = display
+    if wait: time.sleep(wait)
+
+def new_plotter(**kwargs):
+    """A new pyvista plotter (starting Xvfb first if necessary)."""
+    start_xvfb()
+    return pv.Plotter(**kwargs)
 
 @functools.singledispatch
 def vtk_mesh(mesh: df.mesh.Mesh):
@@ -108,7 +135,7 @@ def plot_mesh(mesh, tags=None, plotter=None, gather=False, **pv_kwargs):
             grid.cell_data["Marker"] = marker_g[r]
             grid.set_active_scalars("Marker")
     
-    if len(grids) > 0 and plotter is None: plotter = pv.Plotter()
+    if len(grids) > 0 and plotter is None: plotter = new_plotter()
 
     if plotter is not None:
         for grid in grids: 
@@ -206,7 +233,7 @@ def plot_scalar(scalar, scale=1.0, plotter=None, gather=False, **pv_kwargs):
 
     grids = grids_scalar(scalar, scale=scale, gather=gather)
 
-    if len(grids) > 0 and plotter is None: plotter = pv.Plotter()
+    if len(grids) > 0 and plotter is None: plotter = new_plotter()
 
     if plotter is not None:
         for grid in grids: plotter.add_mesh(grid, **pv_kwargs)
@@ -255,7 +282,7 @@ def plot_scalar_values(scalar, scale=1.0, fmt=".2f", plotter=None, gather=False,
     
     formatter = lambda x: "\n".join((f"{u_:{fmt}}" for u_ in x))
 
-    if values_g is not None and plotter is None: plotter = pv.Plotter()
+    if values_g is not None and plotter is None: plotter = new_plotter()
     
     if plotter is not None:
         if size_local is None or size_local > 0:
@@ -322,7 +349,7 @@ def plot_dofmap(V, plotter=None, gather=False, **pv_kwargs):
     fmt='d'
     formatter = lambda x: "".join((f"{x:{fmt}}"))
 
-    if values_g is not None and plotter is None: plotter = pv.Plotter()
+    if values_g is not None and plotter is None: plotter = new_plotter()
     
     if plotter is not None:
         if size_local is None or size_local > 0:
@@ -365,7 +392,7 @@ def plot_vector(vector, scale=1.0, plotter=None, gather=False, **pv_kwargs):
 
     grids = grids_vector(vector, scale=scale, gather=gather)
     
-    if len(grids) > 0 and plotter is None: plotter = pv.Plotter()
+    if len(grids) > 0 and plotter is None: plotter = new_plotter()
 
     if plotter is not None:
         for grid in grids: plotter.add_mesh(grid, **pv_kwargs)
@@ -398,7 +425,7 @@ def plot_vector_glyphs(vector, factor=1.0, scale=1.0, plotter=None, gather=False
         geom = pv.Arrow()
         glyphs_g.append(grid.glyph(orient=vector.name, factor=factor, geom=geom))
     
-    if len(grids) > 0 and plotter is None: plotter = pv.Plotter()
+    if len(grids) > 0 and plotter is None: plotter = new_plotter()
 
     if plotter is not None:
         for glyphs in glyphs_g: plotter.add_mesh(glyphs, **pv_kwargs)
@@ -420,7 +447,7 @@ def plot_points(points, plotter=None, **pv_kwargs):
       * plotter     - a pyvista plotter, one will be created if none supplied (default=None)
       * **pv_kwargs - kwargs for adding the mesh to the plotter
     """
-    if plotter is None: plotter = pv.Plotter()
+    if plotter is None: plotter = new_plotter()
     if plotter is not None:
         plotter.add_points(np.asarray(points), **pv_kwargs)
     return plotter
@@ -433,6 +460,7 @@ def plot_show(plotter, **pv_kwargs):
       * plotter  - the pyvista plotter
     """    
     if plotter is not None and not pv.OFF_SCREEN:
+        start_xvfb()
         plotter.show(**pv_kwargs)
 
 def plot_save(plotter, filename, **pv_kwargs):
@@ -444,6 +472,7 @@ def plot_save(plotter, filename, **pv_kwargs):
       * filename - filename to save image to
     """
     if plotter is not None:
+        start_xvfb()
         figure = plotter.screenshot(filename, **pv_kwargs)
 
 class PVGridProbe:
